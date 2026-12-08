@@ -11,6 +11,7 @@ class HealthResponse(BaseModel):
     database_engine: Optional[str] = None
     database_details: Optional[str] = None
     mongodb: Optional[Dict[str, Any]] = None
+    cloud_storage: Optional[Dict[str, Any]] = None
 
 class VideoUploadResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -22,6 +23,9 @@ class VideoUploadResponse(BaseModel):
     duration: Optional[float] = None
     fps: Optional[float] = None
     resolution: Optional[str] = None
+    storage_provider: Optional[str] = "local"
+    r2_key: Optional[str] = None
+    thumbnail_url: Optional[str] = None
     created_at: datetime
 
 class VideoProcessResponse(BaseModel):
@@ -39,6 +43,9 @@ class VideoStatusResponse(BaseModel):
     duration: Optional[float] = None
     fps: Optional[float] = None
     error_message: Optional[str] = None
+    storage_provider: Optional[str] = "local"
+    r2_key: Optional[str] = None
+    thumbnail_url: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
@@ -55,6 +62,10 @@ class EventResponse(BaseModel):
     end_time_formatted: str
     evidence_snapshot: Optional[str] = None
     evidence_clip: Optional[str] = None
+    storage_provider: Optional[str] = None
+    cloudinary_public_id: Optional[str] = None
+    cloudinary_url: Optional[str] = None
+    clip_r2_key: Optional[str] = None
     processing_status: str
     created_at: datetime
 

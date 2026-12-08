@@ -11,7 +11,8 @@ import {
   CheckCircle2,
   XCircle,
   Sparkles,
-  Trash2
+  Trash2,
+  Download
 } from 'lucide-react';
 import { api } from '../api/client';
 import { StatusBadge } from '../components/StatusBadge';
@@ -544,7 +545,9 @@ export const VideoAnalysisPage = () => {
                 {recentVideos.map((vid) => (
                   <tr key={vid.video_id} className="hover:bg-slate-800/30 transition-colors">
                     <td className="py-2.5 px-3 font-medium text-slate-200">
-                      <div className="truncate max-w-[240px]" title={vid.filename}>{vid.filename}</div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate max-w-[200px]" title={vid.filename}>{vid.filename}</span>
+                      </div>
                       <div className="text-[10px] text-slate-500 font-mono truncate max-w-[240px]">{vid.video_id}</div>
                     </td>
                     <td className="py-2.5 px-3 text-slate-400 font-mono">
@@ -570,6 +573,15 @@ export const VideoAnalysisPage = () => {
                       >
                         View Events
                       </Link>
+                      <a
+                        href={api.getVideoDownloadUrl(vid.video_id)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="px-2 py-1 text-[11px] font-medium text-slate-400 hover:text-indigo-400 hover:bg-indigo-500/10 rounded-md transition-all inline-block cursor-pointer"
+                        title="Download Video"
+                      >
+                        <Download className="w-3.5 h-3.5 inline" />
+                      </a>
                       <button
                         onClick={() => handleDeleteVideo(vid.video_id)}
                         className="px-2 py-1 text-[11px] font-medium text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 rounded-md transition-all inline-block cursor-pointer"

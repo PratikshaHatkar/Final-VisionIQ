@@ -11,7 +11,7 @@ from torch.amp import autocast
 from src.config import (
     CHECKPOINTS_DIR, CLASSES, CLASS_TO_IDX, NUM_CLASSES,
     NUM_FRAMES, IMG_SIZE, NORM_MEAN, NORM_STD,
-    DEVICE, USE_AMP, EVIDENCE_DIR,
+    DEVICE, USE_AMP, EVIDENCE_DIR, TEMP_DIR,
     DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_WINDOW_SEC, DEFAULT_STRIDE_SEC
 )
 from src.model import build_model
@@ -19,6 +19,7 @@ from src.api.database import SessionLocal
 from src.api.models import Video, Event
 from src.api.storage import get_storage
 from src.api.classifier import get_event_classifier
+from src.api.storage_services import get_storage_manager
 
 def format_hhmmss(seconds: float) -> str:
     """
@@ -140,9 +141,29 @@ def extract_clip_tensor(frames: List[np.ndarray], target_num_frames: int = NUM_F
     tensor = np.transpose(sampled, (3, 0, 1, 2))  # (T, H, W, C) -> (C, T, H, W)
     return torch.tensor(tensor, dtype=torch.float32).unsqueeze(0)
 
+def write_video_clip(frames: List[np.ndarray], output_path: str, fps: float = 30.0) -> Optional[str]:
+    """
+    Writes a list of BGR video frames to a temporary MP4 file.
+    """
+    if not frames:
+        return None
+    try:
+        h, w = frames[0].shape[:2]
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        out = cv2.VideoWriter(output_path, fourcc, fps, (w, h))
+        for f in frames:
+            out.write(f)
+        out.release()
+        return output_path
+    except Exception as e:
+        print(f"[Service Warning] Could not write video clip: {e}")
+        return None
+
 def analyze_video(
     video_path: str,
     video_id: str,
+    user_id: Optional[str] = None,
     threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
     window_sec: float = DEFAULT_WINDOW_SEC,
     stride_sec: float = DEFAULT_STRIDE_SEC
@@ -262,32 +283,75 @@ def analyze_video(
     if current_event is not None:
         merged_events.append(current_event)
 
-    # Build finalized event list and save genuine evidence snapshot images
+    storage_mgr = get_storage_manager()
+    owner_id = user_id or "default_user"
+
+    # Generate and save thumbnail from middle frame
+    try:
+        thumb_idx = min(len(all_frames) // 4, len(all_frames) - 1)
+        thumb_res = storage_mgr.generate_and_save_thumbnail(all_frames[thumb_idx], user_id=owner_id, video_id=video_id)
+        if thumb_res.get("thumbnail_url"):
+            get_storage().update_video_metadata(video_id, {
+                "thumbnail_url": thumb_res.get("thumbnail_url"),
+                "thumbnail_public_id": thumb_res.get("thumbnail_public_id")
+            })
+    except Exception as e:
+        print(f"[Service Warning] Thumbnail generation failed: {e}")
+
+    # Build finalized event list and save genuine evidence snapshot images & clips
     results = []
     for ev in merged_events:
         event_id = str(uuid.uuid4())
         best_frame_idx = min(max(0, ev["best_frame_idx"]), total_frames - 1)
         evidence_frame = all_frames[best_frame_idx]
 
-        # Save snapshot frame to disk
-        snapshot_filename = f"{event_id}.jpg"
-        snapshot_path = os.path.join(EVIDENCE_DIR, snapshot_filename)
-        cv2.imwrite(snapshot_path, evidence_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+        # Save screenshot to Cloudinary (with automatic local caching)
+        snap_res = storage_mgr.save_evidence_screenshot(
+            frame=evidence_frame,
+            user_id=owner_id,
+            event_id=event_id
+        )
 
+        # Generate and save evidence video clip locally
         start_sec = round(ev["start_time"], 2)
         end_sec = round(ev["end_time"], 2)
+        evidence_clip = None
+
+        try:
+            win_start_f = max(0, int(ev["start_time"] * fps))
+            win_end_f = min(total_frames, int(ev["end_time"] * fps) + 1)
+            clip_frames = all_frames[win_start_f:win_end_f]
+            if clip_frames:
+                clip_temp_path = os.path.join(TEMP_DIR, f"clip_{event_id}.mp4")
+                written = write_video_clip(clip_frames, clip_temp_path, fps=fps)
+                if written and os.path.exists(written):
+                    clip_res = storage_mgr.save_evidence_clip(written, user_id=owner_id, event_id=event_id)
+                    evidence_clip = clip_res.get("evidence_clip")
+                    if os.path.abspath(written) != os.path.abspath(clip_res.get("clip_path") or ""):
+                        if os.path.exists(written):
+                            try:
+                                os.remove(written)
+                            except Exception:
+                                pass
+        except Exception as e:
+            print(f"[Service Warning] Evidence clip creation failed: {e}")
 
         results.append({
             "event_id": event_id,
             "video_id": video_id,
+            "user_id": owner_id,
             "activity_label": ev["class"],
             "confidence": round(float(ev["best_confidence"]), 4),
             "start_timestamp": start_sec,
             "end_timestamp": end_sec,
             "start_time_formatted": format_hhmmss(start_sec),
             "end_time_formatted": format_hhmmss(end_sec),
-            "evidence_snapshot": f"/api/evidence/{snapshot_filename}",
-            "evidence_clip": None,
+            "evidence_snapshot": snap_res.get("evidence_snapshot"),
+            "evidence_clip": evidence_clip,
+            "storage_provider": snap_res.get("storage_provider", "local"),
+            "cloudinary_public_id": snap_res.get("cloudinary_public_id"),
+            "cloudinary_url": snap_res.get("cloudinary_url"),
+            "clip_r2_key": None,
             "processing_status": "completed",
             "created_at": datetime.now(timezone.utc)
         })
@@ -302,9 +366,11 @@ def process_video_background(
 ):
     """
     Background worker function executed asynchronously without blocking FastAPI HTTP threads.
-    Persists results directly into MongoDB with automatic SQLite synchronization and deduplication.
+    Executes inference directly on local video, saves evidence snapshots and clips.
     """
     repo = get_storage()
+    storage_mgr = get_storage_manager()
+
     try:
         video = repo.get_video(video_id)
         if not video:
@@ -313,17 +379,21 @@ def process_video_background(
 
         repo.update_video_status(video_id, status="processing")
 
-        # Run model analysis
+        # Prepare readable video path (local storage)
+        readable_path, is_temp = storage_mgr.prepare_video_for_analysis(video)
+
+        # Run model analysis and evidence generation
         events_data = analyze_video(
-            video_path=video["file_path"],
+            video_path=readable_path,
             video_id=video_id,
+            user_id=video.get("user_id"),
             threshold=threshold,
             window_sec=window_sec,
             stride_sec=stride_sec
         )
 
         # Idempotent save: clears any previous events for this video and persists new ones
-        repo.save_events(video_id, events_data)
+        repo.save_events(video_id, events_data, user_id=video.get("user_id"))
 
         repo.update_video_status(video_id, status="completed")
         print(f"[Worker] Video {video_id} processed successfully: {len(events_data)} events saved.")

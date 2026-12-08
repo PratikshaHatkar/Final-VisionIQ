@@ -3,6 +3,16 @@ import torch
 
 # Base Paths
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# Load local .env environment variables if present
+try:
+    from dotenv import load_dotenv
+    env_file = os.path.join(PROJECT_ROOT, ".env")
+    if os.path.exists(env_file):
+        load_dotenv(env_file)
+except Exception as e:
+    print(f"[Config] Note: python-dotenv load skipped: {e}")
+
 DATASET_DIR = os.path.join(PROJECT_ROOT, "DCSASS Dataset")
 LABELS_DIR = os.path.join(DATASET_DIR, "Labels")
 SPLITS_DIR = os.path.join(PROJECT_ROOT, "splits")
@@ -12,6 +22,14 @@ OUTPUTS_DIR = os.path.join(PROJECT_ROOT, "outputs")
 STORAGE_DIR = os.path.join(PROJECT_ROOT, "storage")
 VIDEOS_DIR = os.path.join(STORAGE_DIR, "videos")
 EVIDENCE_DIR = os.path.join(STORAGE_DIR, "evidence")
+EVIDENCE_CLIPS_DIR = os.path.join(EVIDENCE_DIR, "clips")
+TEMP_DIR = os.path.join(STORAGE_DIR, "temp")
+
+# Cloudinary Configuration (Official Cloudinary Python SDK - Images Only)
+CLOUDINARY_CLOUD_NAME = os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
+CLOUDINARY_API_KEY = os.environ.get("CLOUDINARY_API_KEY", "").strip()
+CLOUDINARY_API_SECRET = os.environ.get("CLOUDINARY_API_SECRET", "").strip()
+CLOUDINARY_URL = os.environ.get("CLOUDINARY_URL", "").strip()
 
 # Database & Backend Configuration
 DATABASE_URL = os.environ.get("DATABASE_URL", f"sqlite:///{os.path.join(PROJECT_ROOT, 'visioniq.db')}")
@@ -31,6 +49,8 @@ os.makedirs(CHECKPOINTS_DIR, exist_ok=True)
 os.makedirs(OUTPUTS_DIR, exist_ok=True)
 os.makedirs(VIDEOS_DIR, exist_ok=True)
 os.makedirs(EVIDENCE_DIR, exist_ok=True)
+os.makedirs(EVIDENCE_CLIPS_DIR, exist_ok=True)
+os.makedirs(TEMP_DIR, exist_ok=True)
 
 # 7 Target Activity Classes
 CLASSES = [

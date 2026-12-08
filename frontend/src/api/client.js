@@ -43,14 +43,19 @@ apiClient.interceptors.response.use(
 // Helper to get fully qualified evidence image URL with token
 export const getEvidenceUrl = (snapshotPath) => {
   if (!snapshotPath) return null;
-  const token = localStorage.getItem('visioniq_token');
   if (snapshotPath.startsWith('http://') || snapshotPath.startsWith('https://')) {
+    // If it's a Cloudinary or R2 direct cloud CDN URL, return it directly
+    if (snapshotPath.includes('cloudinary.com') || snapshotPath.includes('r2.cloudflarestorage.com') || snapshotPath.includes('X-Amz-Signature')) {
+      return snapshotPath;
+    }
+    const token = localStorage.getItem('visioniq_token');
     if (!token) return snapshotPath;
     const sep = snapshotPath.includes('?') ? '&' : '?';
     return `${snapshotPath}${sep}token=${encodeURIComponent(token)}`;
   }
   const cleanPath = snapshotPath.startsWith('/') ? snapshotPath : `/${snapshotPath}`;
   const base = `${BASE_URL}${cleanPath}`;
+  const token = localStorage.getItem('visioniq_token');
   if (!token) return base;
   const sep = base.includes('?') ? '&' : '?';
   return `${base}${sep}token=${encodeURIComponent(token)}`;

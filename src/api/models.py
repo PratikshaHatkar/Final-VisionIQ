@@ -34,6 +34,10 @@ class Video(Base):
     width = Column(Integer, nullable=True)
     height = Column(Integer, nullable=True)
     error_message = Column(Text, nullable=True)
+    storage_provider = Column(String(50), nullable=False, default="local")  # local, r2
+    r2_key = Column(String(500), nullable=True)
+    thumbnail_url = Column(String(500), nullable=True)
+    thumbnail_public_id = Column(String(255), nullable=True)
     created_at = Column(DateTime, default=utc_now, nullable=False)
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
 
@@ -54,6 +58,10 @@ class Event(Base):
     end_time_formatted = Column(String(20), nullable=False)
     evidence_snapshot = Column(String(500), nullable=True)
     evidence_clip = Column(String(500), nullable=True)
+    storage_provider = Column(String(50), default="local", nullable=False)  # local, cloudinary
+    cloudinary_public_id = Column(String(255), nullable=True)
+    cloudinary_url = Column(String(500), nullable=True)
+    clip_r2_key = Column(String(500), nullable=True)
     processing_status = Column(String(50), default="completed", nullable=False)
     created_at = Column(DateTime, default=utc_now, nullable=False)
 

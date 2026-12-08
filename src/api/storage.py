@@ -205,9 +205,13 @@ class StorageRepository:
             "video_id": video_id,
             "user_id": owner_id,
             "filename": video_data["filename"],
-            "file_path": video_data["file_path"],
+            "file_path": video_data.get("file_path", ""),
             "file_size": video_data.get("file_size", 0),
             "status": video_data.get("status", "uploaded"),
+            "storage_provider": video_data.get("storage_provider", "local"),
+            "r2_key": video_data.get("r2_key"),
+            "thumbnail_url": video_data.get("thumbnail_url"),
+            "thumbnail_public_id": video_data.get("thumbnail_public_id"),
             "duration": video_data.get("duration"),
             "fps": video_data.get("fps"),
             "total_frames": video_data.get("total_frames"),
@@ -243,6 +247,10 @@ class StorageRepository:
                         file_path=doc["file_path"],
                         file_size=doc["file_size"],
                         status=doc["status"],
+                        storage_provider=doc["storage_provider"],
+                        r2_key=doc["r2_key"],
+                        thumbnail_url=doc["thumbnail_url"],
+                        thumbnail_public_id=doc["thumbnail_public_id"],
                         duration=doc["duration"],
                         fps=doc["fps"],
                         total_frames=doc["total_frames"],
@@ -254,8 +262,16 @@ class StorageRepository:
                     )
                     sq_db.add(v_model)
                     sq_db.commit()
-                elif owner_id and not existing.user_id:
-                    existing.user_id = owner_id
+                else:
+                    if owner_id and not existing.user_id:
+                        existing.user_id = owner_id
+                    existing.storage_provider = doc["storage_provider"]
+                    if doc["r2_key"]:
+                        existing.r2_key = doc["r2_key"]
+                    if doc["thumbnail_url"]:
+                        existing.thumbnail_url = doc["thumbnail_url"]
+                    if doc["thumbnail_public_id"]:
+                        existing.thumbnail_public_id = doc["thumbnail_public_id"]
                     sq_db.commit()
         except Exception as e:
             print(f"[Storage Warning] Mirror to SQLite failed for video {video_id}: {e}")
@@ -295,6 +311,10 @@ class StorageRepository:
                         "file_path": v.file_path,
                         "file_size": v.file_size,
                         "status": v.status,
+                        "storage_provider": getattr(v, "storage_provider", "local") or "local",
+                        "r2_key": getattr(v, "r2_key", None),
+                        "thumbnail_url": getattr(v, "thumbnail_url", None),
+                        "thumbnail_public_id": getattr(v, "thumbnail_public_id", None),
                         "duration": v.duration,
                         "fps": v.fps,
                         "total_frames": v.total_frames,
@@ -309,6 +329,30 @@ class StorageRepository:
             print(f"[Storage Error] SQLite get_video failed: {e}")
 
         return None
+
+    def update_video_metadata(self, video_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """
+        Updates metadata fields (e.g. thumbnail_url, storage_provider, r2_key) for a video.
+        """
+        now = utc_now()
+        updates["updated_at"] = now
+        db = get_mongo_db()
+        if db is not None:
+            try:
+                db["videos"].update_one({"video_id": video_id}, {"$set": updates})
+            except Exception as e:
+                print(f"[Storage Error] Mongo update_video_metadata failed: {e}")
+        try:
+            with SessionLocal() as sq_db:
+                v = sq_db.query(Video).filter(Video.id == video_id).first()
+                if v:
+                    for k, val in updates.items():
+                        if hasattr(v, k):
+                            setattr(v, k, val)
+                    sq_db.commit()
+        except Exception as e:
+            print(f"[Storage Error] SQLite update_video_metadata failed: {e}")
+        return self.get_video(video_id)
 
     def update_video_status(
         self,
@@ -398,6 +442,10 @@ class StorageRepository:
                         end_time_formatted=ed["end_time_formatted"],
                         evidence_snapshot=ed.get("evidence_snapshot"),
                         evidence_clip=ed.get("evidence_clip"),
+                        storage_provider=ed.get("storage_provider", "local"),
+                        cloudinary_public_id=ed.get("cloudinary_public_id"),
+                        cloudinary_url=ed.get("cloudinary_url"),
+                        clip_r2_key=ed.get("clip_r2_key"),
                         processing_status=ed.get("processing_status", "completed"),
                         created_at=ed.get("created_at") or utc_now()
                     )
@@ -452,6 +500,10 @@ class StorageRepository:
                             "end_time_formatted": ev.end_time_formatted,
                             "evidence_snapshot": ev.evidence_snapshot,
                             "evidence_clip": ev.evidence_clip,
+                            "storage_provider": getattr(ev, "storage_provider", None),
+                            "cloudinary_public_id": getattr(ev, "cloudinary_public_id", None),
+                            "cloudinary_url": getattr(ev, "cloudinary_url", None),
+                            "clip_r2_key": getattr(ev, "clip_r2_key", None),
                             "processing_status": ev.processing_status,
                             "created_at": ev.created_at
                         }
@@ -589,6 +641,10 @@ class StorageRepository:
                         "end_time_formatted": ev.end_time_formatted,
                         "evidence_snapshot": ev.evidence_snapshot,
                         "evidence_clip": ev.evidence_clip,
+                        "storage_provider": getattr(ev, "storage_provider", None),
+                        "cloudinary_public_id": getattr(ev, "cloudinary_public_id", None),
+                        "cloudinary_url": getattr(ev, "cloudinary_url", None),
+                        "clip_r2_key": getattr(ev, "clip_r2_key", None),
                         "processing_status": ev.processing_status,
                         "created_at": ev.created_at
                     }
@@ -636,13 +692,38 @@ class StorageRepository:
 
     def delete_event(self, event_id: str, user_id: Optional[str] = None) -> bool:
         """
-        Deletes a single event by event_id from MongoDB and SQLite, validating ownership.
+        Deletes a single event by event_id, cleans remote/local evidence assets,
+        and deletes from MongoDB and SQLite, validating ownership.
         """
         deleted = False
         db = get_mongo_db()
         q = {"$or": [{"event_id": event_id}, {"id": event_id}]}
         if user_id:
             q["user_id"] = user_id
+
+        # Clean cloud/local evidence assets
+        try:
+            ev_doc = None
+            if db is not None:
+                ev_doc = db["events"].find_one(q)
+            if not ev_doc:
+                with SessionLocal() as sq_db:
+                    sq_ev = sq_db.query(Event).filter(Event.id == event_id)
+                    if user_id:
+                        sq_ev = sq_ev.filter(Event.user_id == user_id)
+                    ev_rec = sq_ev.first()
+                    if ev_rec:
+                        ev_doc = {
+                            "cloudinary_public_id": getattr(ev_rec, "cloudinary_public_id", None),
+                            "clip_r2_key": getattr(ev_rec, "clip_r2_key", None),
+                            "evidence_snapshot": ev_rec.evidence_snapshot
+                        }
+            if ev_doc:
+                from src.api.storage_services import get_storage_manager
+                get_storage_manager().delete_event_assets(ev_doc)
+        except Exception as e:
+            print(f"[Storage Warning] Could not clean event assets: {e}")
+
         if db is not None:
             try:
                 res = db["events"].delete_one(q)
@@ -694,6 +775,9 @@ class StorageRepository:
                         "file_path": v.file_path,
                         "file_size": v.file_size,
                         "status": v.status,
+                        "storage_provider": getattr(v, "storage_provider", "local") or "local",
+                        "r2_key": getattr(v, "r2_key", None),
+                        "thumbnail_url": getattr(v, "thumbnail_url", None),
                         "duration": v.duration,
                         "fps": v.fps,
                         "total_frames": v.total_frames,
@@ -713,12 +797,24 @@ class StorageRepository:
 
     def delete_video(self, video_id: str, user_id: Optional[str] = None) -> bool:
         """
-        Deletes a video, its physical file from disk, and all associated detected events.
+        Deletes a video, its physical file from disk or R2, associated thumbnail,
+        and all associated detected events and evidence assets.
         Validates ownership if user_id is provided.
         """
         video = self.get_video(video_id, user_id=user_id)
         if not video:
             return False
+
+        # Clean remote/local assets for associated events
+        events = self.get_video_events(video_id, user_id=user_id)
+        try:
+            from src.api.storage_services import get_storage_manager
+            mgr = get_storage_manager()
+            for ev in events:
+                mgr.delete_event_assets(ev)
+            mgr.delete_video_assets(video)
+        except Exception as e:
+            print(f"[Storage Warning] Could not clean remote/local video assets: {e}")
 
         # 1. Delete associated events & video from MongoDB
         db = get_mongo_db()
@@ -738,27 +834,27 @@ class StorageRepository:
         except Exception as e:
             print(f"[Storage Error] SQLite delete_video failed: {e}")
 
-        # 3. Clean up physical file on disk if it exists
-        file_path = video.get("file_path")
-        if file_path and os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except Exception as e:
-                print(f"[Storage Warning] Could not remove video file from disk: {e}")
-
         return True
 
     def is_evidence_owned_by_user(self, filename: str, user_id: str) -> bool:
         """
         Validates whether an evidence snapshot image is associated with an event or video owned by user_id.
+        Supports lookup by filename, event ID, Cloudinary public ID, or URL.
         """
         clean_fn = os.path.basename(filename)
+        clean_id = os.path.splitext(clean_fn)[0]
+
         db = get_mongo_db()
         if db is not None:
             try:
                 ev = db["events"].find_one({
                     "user_id": user_id,
-                    "evidence_snapshot": {"$regex": re.escape(clean_fn)}
+                    "$or": [
+                        {"evidence_snapshot": {"$regex": re.escape(clean_fn)}},
+                        {"cloudinary_public_id": {"$regex": re.escape(clean_id)}},
+                        {"event_id": clean_id},
+                        {"id": clean_id}
+                    ]
                 })
                 if ev:
                     return True
@@ -768,9 +864,21 @@ class StorageRepository:
                 })
                 if inc:
                     return True
-                ev_any = db["events"].find_one({"evidence_snapshot": {"$regex": re.escape(clean_fn)}})
+                ev_any = db["events"].find_one({
+                    "$or": [
+                        {"evidence_snapshot": {"$regex": re.escape(clean_fn)}},
+                        {"cloudinary_public_id": {"$regex": re.escape(clean_id)}},
+                        {"event_id": clean_id},
+                        {"id": clean_id}
+                    ]
+                })
                 if ev_any and ev_any.get("video_id"):
                     v = db["videos"].find_one({"$or": [{"video_id": ev_any["video_id"]}, {"id": ev_any["video_id"]}], "user_id": user_id})
+                    if v:
+                        return True
+                if clean_fn.startswith("thumb_"):
+                    vid_cand = clean_id[6:]
+                    v = db["videos"].find_one({"$or": [{"video_id": vid_cand}, {"id": vid_cand}], "user_id": user_id})
                     if v:
                         return True
             except Exception as e:
@@ -780,7 +888,9 @@ class StorageRepository:
             with SessionLocal() as sq_db:
                 ev = sq_db.query(Event).filter(
                     Event.user_id == user_id,
-                    Event.evidence_snapshot.like(f"%{clean_fn}%")
+                    (Event.evidence_snapshot.like(f"%{clean_fn}%")) |
+                    (Event.id == clean_id) |
+                    (Event.cloudinary_public_id.like(f"%{clean_id}%"))
                 ).first()
                 if ev:
                     return True
@@ -793,13 +903,155 @@ class StorageRepository:
                 if inc:
                     return True
 
-                ev_any = sq_db.query(Event).filter(Event.evidence_snapshot.like(f"%{clean_fn}%")).first()
+                ev_any = sq_db.query(Event).filter(
+                    (Event.evidence_snapshot.like(f"%{clean_fn}%")) |
+                    (Event.id == clean_id) |
+                    (Event.cloudinary_public_id.like(f"%{clean_id}%"))
+                ).first()
                 if ev_any and ev_any.video_id:
                     v = sq_db.query(Video).filter(Video.id == ev_any.video_id, Video.user_id == user_id).first()
                     if v:
                         return True
+
+                if clean_fn.startswith("thumb_"):
+                    vid_cand = clean_id[6:]
+                    v = sq_db.query(Video).filter(
+                        (Video.id == vid_cand) | (Video.video_id == vid_cand),
+                        Video.user_id == user_id
+                    ).first()
+                    if v:
+                        return True
         except Exception as e:
             print(f"[Storage Error] SQLite is_evidence_owned_by_user failed: {e}")
+
+        return False
+
+    def get_event_by_snapshot(self, filename: str, user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """
+        Retrieves event document associated with an evidence filename or event ID.
+        """
+        clean_fn = os.path.basename(filename)
+        clean_id = os.path.splitext(clean_fn)[0]
+
+        db = get_mongo_db()
+        if db is not None:
+            try:
+                q = {
+                    "$or": [
+                        {"evidence_snapshot": {"$regex": re.escape(clean_fn)}},
+                        {"cloudinary_public_id": {"$regex": re.escape(clean_id)}},
+                        {"event_id": clean_id},
+                        {"id": clean_id}
+                    ]
+                }
+                if user_id:
+                    q["user_id"] = user_id
+                doc = db["events"].find_one(q, {"_id": 0})
+                if doc:
+                    return doc
+            except Exception as e:
+                print(f"[Storage Error] Mongo get_event_by_snapshot failed: {e}")
+
+        try:
+            with SessionLocal() as sq_db:
+                q = sq_db.query(Event).filter(
+                    (Event.evidence_snapshot.like(f"%{clean_fn}%")) |
+                    (Event.id == clean_id) |
+                    (Event.cloudinary_public_id.like(f"%{clean_id}%"))
+                )
+                if user_id:
+                    q = q.filter(Event.user_id == user_id)
+                ev = q.first()
+                if ev:
+                    return {
+                        "event_id": ev.id,
+                        "user_id": ev.user_id,
+                        "video_id": ev.video_id,
+                        "activity_label": ev.activity_label,
+                        "confidence": ev.confidence,
+                        "start_timestamp": ev.start_timestamp,
+                        "end_timestamp": ev.end_timestamp,
+                        "start_time_formatted": ev.start_time_formatted,
+                        "end_time_formatted": ev.end_time_formatted,
+                        "evidence_snapshot": ev.evidence_snapshot,
+                        "evidence_clip": ev.evidence_clip,
+                        "storage_provider": getattr(ev, "storage_provider", None),
+                        "cloudinary_public_id": getattr(ev, "cloudinary_public_id", None),
+                        "cloudinary_url": getattr(ev, "cloudinary_url", None),
+                        "clip_r2_key": getattr(ev, "clip_r2_key", None),
+                        "processing_status": ev.processing_status,
+                        "created_at": ev.created_at
+                    }
+        except Exception as e:
+            print(f"[Storage Error] SQLite get_event_by_snapshot failed: {e}")
+
+        return None
+
+    def is_clip_owned_by_user(self, filename: str, user_id: str) -> bool:
+        """
+        Validates whether an evidence video clip is associated with an event or video owned by user_id.
+        """
+        clean_fn = os.path.basename(filename)
+        clean_id = os.path.splitext(clean_fn)[0]
+
+        db = get_mongo_db()
+        if db is not None:
+            try:
+                ev = db["events"].find_one({
+                    "user_id": user_id,
+                    "$or": [
+                        {"evidence_clip": {"$regex": re.escape(clean_fn)}},
+                        {"event_id": clean_id},
+                        {"id": clean_id}
+                    ]
+                })
+                if ev:
+                    return True
+                ev_any = db["events"].find_one({
+                    "$or": [
+                        {"evidence_clip": {"$regex": re.escape(clean_fn)}},
+                        {"event_id": clean_id},
+                        {"id": clean_id}
+                    ]
+                })
+                if ev_any and ev_any.get("video_id"):
+                    v = db["videos"].find_one({"$or": [{"video_id": ev_any["video_id"]}, {"id": ev_any["video_id"]}], "user_id": user_id})
+                    if v:
+                        return True
+                if clean_fn.startswith("thumb_"):
+                    vid_cand = clean_id[6:]
+                    v = db["videos"].find_one({"$or": [{"video_id": vid_cand}, {"id": vid_cand}], "user_id": user_id})
+                    if v:
+                        return True
+            except Exception as e:
+                print(f"[Storage Error] Mongo is_clip_owned_by_user failed: {e}")
+
+        try:
+            with SessionLocal() as sq_db:
+                ev = sq_db.query(Event).filter(
+                    Event.user_id == user_id,
+                    (Event.evidence_clip.like(f"%{clean_fn}%")) | (Event.id == clean_id)
+                ).first()
+                if ev:
+                    return True
+                ev_any = sq_db.query(Event).filter(
+                    (Event.evidence_clip.like(f"%{clean_fn}%")) | (Event.id == clean_id)
+                ).first()
+                if ev_any and ev_any.video_id:
+                    v = sq_db.query(Video).filter(Video.id == ev_any.video_id, Video.user_id == user_id).first()
+                    if v:
+                        return True
+
+                if clean_fn.startswith("thumb_"):
+                    vid_cand = clean_id[6:]
+                    v = sq_db.query(Video).filter(
+                        (Video.id == vid_cand) | (Video.video_id == vid_cand),
+                        Video.user_id == user_id
+                    ).first()
+                    if v:
+                        return True
+        except Exception as e:
+            print(f"[Storage Error] SQLite is_clip_owned_by_user failed: {e}")
 
         return False
 

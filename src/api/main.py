@@ -10,11 +10,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
 from src.config import (
-    ALLOWED_EXTENSIONS, VIDEOS_DIR, EVIDENCE_DIR,
+    ALLOWED_EXTENSIONS, VIDEOS_DIR, EVIDENCE_DIR, EVIDENCE_CLIPS_DIR, TEMP_DIR,
     DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_WINDOW_SEC, DEFAULT_STRIDE_SEC
 )
 from src.api.database import get_db
 from src.api.storage import get_storage
+from src.api.storage_services import get_storage_manager
 from src.api.schemas import (
     HealthResponse, VideoUploadResponse, VideoProcessResponse,
     VideoStatusResponse, VideosListResponse, EventResponse, EventsListResponse,
@@ -107,6 +108,7 @@ def health_check():
     model_mgr = ModelManager.get_instance()
     storage = get_storage()
     db_info = storage.get_status()
+    cloud_status = get_storage_manager().get_status()
 
     return HealthResponse(
         status="healthy",
@@ -120,7 +122,8 @@ def health_check():
             "connected": db_info["engine"] == "mongodb",
             "details": db_info["details"],
             "database": db_info["database"]
-        }
+        },
+        cloud_storage=cloud_status
     )
 
 # -------------------------------------------------------------
@@ -298,15 +301,27 @@ async def upload_video(
             os.remove(destination_path)
         raise HTTPException(status_code=400, detail=f"Invalid or corrupted video: {str(e)}")
 
+    # Delegate storage to StorageManager (Local video storage)
+    storage_mgr = get_storage_manager()
+    upload_res = storage_mgr.save_uploaded_video(
+        local_staging_path=destination_path,
+        filename=file.filename,
+        user_id=current_user["id"],
+        video_id=video_id
+    )
+
     # Store in database via StorageRepository with authenticated user ownership
     storage = get_storage()
     video_record = storage.create_video({
         "video_id": video_id,
         "user_id": current_user["id"],
         "filename": file.filename,
-        "file_path": destination_path,
+        "file_path": upload_res["file_path"],
         "file_size": bytes_written,
         "status": "uploaded",
+        "storage_provider": upload_res["storage_provider"],
+        "r2_key": None,
+        "thumbnail_url": None,
         "duration": meta.get("duration"),
         "fps": meta.get("fps"),
         "total_frames": meta.get("total_frames"),
@@ -324,6 +339,9 @@ async def upload_video(
         duration=video_record.get("duration"),
         fps=video_record.get("fps"),
         resolution=video_record.get("resolution") or (f"{video_record['width']}x{video_record['height']}" if video_record.get("width") and video_record.get("height") else None),
+        storage_provider=video_record.get("storage_provider", "local"),
+        r2_key=video_record.get("r2_key"),
+        thumbnail_url=video_record.get("thumbnail_url"),
         created_at=video_record["created_at"]
     )
 
@@ -351,8 +369,10 @@ def process_video(
     if video["status"] == "processing":
         raise HTTPException(status_code=409, detail="Video is already being processed.")
 
-    if not os.path.exists(video["file_path"]):
-        raise HTTPException(status_code=404, detail="Underlying video file is missing from disk.")
+    # Check that video file is available locally
+    file_exists = video.get("file_path") and os.path.exists(video["file_path"])
+    if not file_exists:
+        raise HTTPException(status_code=404, detail="Underlying video file is missing from local storage.")
 
     # Mark as processing in storage
     storage.update_video_status(video_id, status="processing")
@@ -398,6 +418,9 @@ def list_videos(
                 duration=v.get("duration"),
                 fps=v.get("fps"),
                 error_message=v.get("error_message"),
+                storage_provider=v.get("storage_provider", "local"),
+                r2_key=v.get("r2_key"),
+                thumbnail_url=v.get("thumbnail_url"),
                 created_at=v["created_at"],
                 updated_at=v.get("updated_at") or v["created_at"]
             )
@@ -432,6 +455,9 @@ def get_video_status(
         duration=video.get("duration"),
         fps=video.get("fps"),
         error_message=video.get("error_message"),
+        storage_provider=video.get("storage_provider", "local"),
+        r2_key=video.get("r2_key"),
+        thumbnail_url=video.get("thumbnail_url"),
         created_at=video["created_at"],
         updated_at=video.get("updated_at") or video["created_at"]
     )
@@ -464,17 +490,24 @@ def download_video(
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
     """
-    Downloads the underlying video file.
+    Downloads the underlying video file from local storage.
+    Streams the file directly via FileResponse.
     Enforces user ownership to prevent unauthorized access.
     """
     storage = get_storage()
     video = storage.get_video(video_id, user_id=current_user["id"])
     if not video:
         raise HTTPException(status_code=404, detail=f"Video '{video_id}' not found.")
-    file_path = video.get("file_path")
-    if not file_path or not os.path.exists(file_path):
+
+    storage_mgr = get_storage_manager()
+    download_info = storage_mgr.get_video_download(video)
+
+    if download_info["type"] == "file":
+        return FileResponse(download_info["file_path"], filename=download_info["filename"])
+    elif download_info["type"] == "redirect":
+        return RedirectResponse(url=download_info["url"], status_code=status.HTTP_307_TEMPORARY_REDIRECT)
+    else:
         raise HTTPException(status_code=404, detail="Video file not found on disk.")
-    return FileResponse(file_path, filename=video.get("filename", f"{video_id}.mp4"))
 
 # -------------------------------------------------------------
 # 7. Video Events Endpoint (User Scoped)
@@ -506,6 +539,10 @@ def get_video_events(
             end_time_formatted=ev["end_time_formatted"],
             evidence_snapshot=ev.get("evidence_snapshot"),
             evidence_clip=ev.get("evidence_clip"),
+            storage_provider=ev.get("storage_provider"),
+            cloudinary_public_id=ev.get("cloudinary_public_id"),
+            cloudinary_url=ev.get("cloudinary_url"),
+            clip_r2_key=ev.get("clip_r2_key"),
             processing_status=ev.get("processing_status", "completed"),
             created_at=ev.get("created_at") or datetime.now(timezone.utc)
         )
@@ -551,6 +588,10 @@ def list_events(
                 end_time_formatted=ev["end_time_formatted"],
                 evidence_snapshot=ev.get("evidence_snapshot"),
                 evidence_clip=ev.get("evidence_clip"),
+                storage_provider=ev.get("storage_provider"),
+                cloudinary_public_id=ev.get("cloudinary_public_id"),
+                cloudinary_url=ev.get("cloudinary_url"),
+                clip_r2_key=ev.get("clip_r2_key"),
                 processing_status=ev.get("processing_status", "completed"),
                 created_at=ev.get("created_at") or datetime.now(timezone.utc)
             )
@@ -603,20 +644,56 @@ def get_evidence_snapshot(
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
     """
-    Safely serves an evidence snapshot image from disk.
+    Safely serves an evidence snapshot image.
+    If stored in Cloudinary, redirects to the secure CDN URL.
+    If stored locally, serves the file from disk via FileResponse.
     Enforces user ownership validation to prevent unauthorized access or IDOR.
     """
     clean_filename = os.path.basename(filename)
-    file_path = os.path.join(EVIDENCE_DIR, clean_filename)
-
-    if not os.path.isfile(file_path):
-        raise HTTPException(status_code=404, detail="Evidence snapshot not found.")
-
     storage = get_storage()
+
     if not storage.is_evidence_owned_by_user(clean_filename, current_user["id"]):
         raise HTTPException(status_code=404, detail="Evidence snapshot not found.")
 
-    return FileResponse(file_path, media_type="image/jpeg")
+    # Check if event has a Cloudinary secure URL
+    ev = storage.get_event_by_snapshot(clean_filename, user_id=current_user["id"])
+    if ev and ev.get("cloudinary_url"):
+        return RedirectResponse(url=ev["cloudinary_url"], status_code=status.HTTP_307_TEMPORARY_REDIRECT)
+
+    file_path = os.path.join(EVIDENCE_DIR, clean_filename)
+    if os.path.isfile(file_path):
+        return FileResponse(file_path, media_type="image/jpeg")
+
+    raise HTTPException(status_code=404, detail="Evidence snapshot not found.")
+
+# -------------------------------------------------------------
+# 9b. Evidence Video Clip Serving Endpoint (User Scoped - Local Storage)
+# -------------------------------------------------------------
+@app.get("/api/evidence/clips/{filename}", tags=["Evidence"])
+def get_evidence_clip(
+    filename: str,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """
+    Safely serves an evidence video clip stored locally.
+    Enforces user ownership validation to prevent unauthorized access or IDOR.
+    """
+    clean_filename = os.path.basename(filename)
+    storage = get_storage()
+
+    if not storage.is_clip_owned_by_user(clean_filename, current_user["id"]):
+        raise HTTPException(status_code=404, detail="Evidence clip not found.")
+
+    file_path = os.path.join(EVIDENCE_CLIPS_DIR, clean_filename)
+    if os.path.isfile(file_path):
+        return FileResponse(file_path, media_type="video/mp4")
+
+    # Also check root EVIDENCE_DIR for backward compatibility
+    legacy_path = os.path.join(EVIDENCE_DIR, clean_filename)
+    if os.path.isfile(legacy_path):
+        return FileResponse(legacy_path, media_type="video/mp4")
+
+    raise HTTPException(status_code=404, detail="Evidence clip not found.")
 
 # -------------------------------------------------------------
 # 10. Semantic Search & Grounded AI Chatbot Endpoint (User Scoped)

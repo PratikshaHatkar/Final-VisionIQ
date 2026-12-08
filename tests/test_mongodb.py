@@ -32,11 +32,18 @@ def create_synthetic_mp4(filepath: str, num_frames: int = 30, fps: int = 30, wid
 @pytest.fixture(scope="module", autouse=True)
 def setup_mongo_test_environment():
     """
-    Initializes storage, indexes, and loads model for tests.
+    Initializes storage, indexes, loads model, and sets authenticated test client header.
     """
     repo = get_storage()
     repo.initialize()
     ModelManager.get_instance().load_model()
+
+    from src.api.auth import create_access_token
+    user = repo.get_user_by_email("mongo.tester@visioniq.io")
+    if not user:
+        user = repo.create_user("Mongo Tester", "mongo.tester@visioniq.io", "hashed_pw")
+    token = create_access_token({"sub": user["id"], "email": user["email"]})
+    client.headers.update({"Authorization": f"Bearer {token}"})
     yield
 
 def test_01_mongo_connection_and_indexes():
